@@ -1,0 +1,14 @@
+{
+  "simulation": true,
+  "self": {"id": "loopback:self", "nickname": "Offline Simulation Bot"},
+  "friends": [{"id": "loopback:alice", "nickname": "Simulation Alice", "remark": "OFFLINE ONLY"}],
+  "groups": [{"id": "loopback:room", "name": "Offline Simulation Room", "memberCount": 2}],
+  "members": [
+    {"id": "loopback:self", "nickname": "Offline Simulation Bot", "groupId": "loopback:room", "role": "owner"},
+    {"id": "loopback:alice", "nickname": "Simulation Alice", "groupId": "loopback:room", "role": "member"}
+  ],
+  "events": [
+    {"delayMs": 3000, "event": {"type": "event.message", "payload": {"id": "loopback:replay:1", "chatType": "private", "peerId": "loopback:alice", "sender": {"id": "loopback:alice", "nickname": "Simulation Alice"}, "direction": "incoming", "message": [{"type": "text", "data": {"text": "Offline replay: no WeChat process is connected."}}]}}},
+    {"delayMs": 6000, "event": {"type": "event.message", "payload": {"id": "loopback:replay:2", "chatType": "group", "peerId": "loopback:room", "sender": {"id": "loopback:alice", "nickname": "Simulation Alice"}, "direction": "incoming", "message": [{"type": "text", "data": {"text": "Simulation group message"}}, {"type": "image", "data": {"file": "simulation-image.png"}}]}}}
+  ]
+}

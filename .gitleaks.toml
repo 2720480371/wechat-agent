@@ -1,0 +1,11 @@
+title = "Wechat Agent source scan"
+[extend]
+useDefault = true
+
+# Exactly one published synthetic AES fixture, not a real account credential.
+[[allowlists]]
+description = "Synthetic CDN parser test key"
+condition = "AND"
+paths = ['''^tests/upgrade\.test\.mjs$''']
+regexTarget = "secret"
+regexes = ['''^0123456789abcdef0123456789abcdef$''']

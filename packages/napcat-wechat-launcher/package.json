@@ -1,0 +1,5 @@
+{
+  "name": "@napcat-wechat/launcher", "version": "0.1.0", "type": "module", "private": true,
+  "bin": {"napcat-wechat": "./dist/cli.js"},
+  "dependencies": {"@napcat-wechat/protocol": "0.1.0", "@napcat-wechat/core": "0.1.0", "@napcat-wechat/onebot": "0.1.0"}
+}

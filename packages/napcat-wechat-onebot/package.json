@@ -1,0 +1,5 @@
+{
+  "name": "@napcat-wechat/onebot", "version": "0.1.0", "type": "module", "private": true,
+  "exports": {".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}},
+  "dependencies": {"@napcat-wechat/protocol": "0.1.0", "@napcat-wechat/core": "0.1.0", "ws": "^8.18.3"}
+}

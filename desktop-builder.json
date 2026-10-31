@@ -1,0 +1,35 @@
+{
+  "appId": "local.wechat.workbench",
+  "productName": "Wechat Agent",
+  "directories": {
+    "app": "storage/cache/desktop-app",
+    "output": "release"
+  },
+  "asar": false,
+  "npmRebuild": false,
+  "electronDist": "node_modules/electron/dist",
+  "files": [
+    "**/*",
+    "!**/*.map",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!**/test/**",
+    "!**/tests/**",
+    "!**/*qa.cjs"
+  ],
+  "win": {
+    "target": "nsis",
+    "icon": "desktop/icon.ico",
+    "signExecutable": false,
+    "artifactName": "Wechat-Agent-${version}-Setup.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "deleteAppDataOnUninstall": false,
+    "shortcutName": "Wechat Agent"
+  }
+}

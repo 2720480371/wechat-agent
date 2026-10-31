@@ -1,0 +1,9 @@
+{
+  "files": [],
+  "references": [
+    {"path": "packages/napcat-wechat-protocol"},
+    {"path": "packages/napcat-wechat-core"},
+    {"path": "packages/napcat-wechat-onebot"},
+    {"path": "packages/napcat-wechat-launcher"}
+  ]
+}
