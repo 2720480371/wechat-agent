@@ -19,7 +19,9 @@ from .longlink import ProtocolError, fv, ld, parse_pb
 
 
 class AuthError(RuntimeError):
-    pass
+    def __init__(self, message, *, ret=None):
+        super().__init__(message)
+        self.ret = ret
 
 
 WIRE_GAPS = (
@@ -155,7 +157,7 @@ class QRChallenge:
     def parse(cls, plaintext):
         ret, message = base_response(plaintext)
         if ret != 0:
-            raise AuthError("GetLoginQRCode ret=%d: %s" % (ret, message))
+            raise AuthError("GetLoginQRCode ret=%d: %s" % (ret, message), ret=ret)
         fields = _fields(plaintext)
         uuid = _one(fields, 3, 2).decode("utf-8")
         image = _buffer(_one(fields, 2, 2))
@@ -189,8 +191,8 @@ def decrypt_notification(plaintext, challenge):
     if ret != 0:
         if ret == -2007:
             raise AuthError(
-                "QR code expired on server (ret=-2007); no automatic refresh")
-        raise AuthError("CheckLoginQRCode ret=%d: %s" % (ret, message))
+                "QR code expired on server (ret=-2007); no automatic refresh", ret=ret)
+        raise AuthError("CheckLoginQRCode ret=%d: %s" % (ret, message), ret=ret)
     pkg = _fields(_one(_fields(plaintext), 3, 2))
     encrypted = _buffer(_one(pkg, 1, 2))
     fields = _fields(_cbc_decrypt(challenge.notify_key, encrypted))
@@ -388,7 +390,7 @@ class ManualAuthGuard:
             ret, message, response = self._send(send, 2)
         if ret != 0:
             self.trace.add("ManualAuth", "halted", ret=ret)
-            raise AuthError("ManualAuth ret=%d: %s; no retry" % (ret, message))
+            raise AuthError("ManualAuth ret=%d: %s; no retry" % (ret, message), ret=ret)
         self.trace.add("ManualAuth", "accepted", ret=0)
         return response
 

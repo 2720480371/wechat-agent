@@ -68,7 +68,8 @@ export function protectStorage(root: string) {
     )
       return;
   }
-  const identity = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+  const system32 = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
+  const identity = execFileSync(path.join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     encoding: "utf8",
     windowsHide: true,
   });
@@ -95,7 +96,7 @@ export function protectStorage(root: string) {
       );
     const flags = lstatSync(target).isDirectory() ? "(OI)(CI)F" : "F";
     execFileSync(
-      "icacls.exe",
+      path.join(system32, "icacls.exe"),
       [
         target,
         "/inheritance:r",

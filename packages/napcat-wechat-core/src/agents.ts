@@ -18,6 +18,7 @@ const ConversationEdit = z.object({ title: z.string().trim().min(1).max(80).rege
 const HistoryQuery = z.object({ search: z.string().trim().max(200).default(''), workspaceId: z.string().uuid().optional(), archived: z.enum(['active', 'archived']).default('active'), offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(100).default(50) }).strict();
 const Questions = z.array(z.object({ id: z.string(), header: z.string(), question: z.string(), isSecret: z.boolean().optional(), isOther: z.boolean().optional(), options: z.array(z.object({ label: z.string(), description: z.string() })).nullable().optional() })).min(1).max(10);
 const Binding = z.object({ id: z.string().uuid(), accountId: z.string().min(1).max(256), peerId: z.string().min(1).max(256), senderId: z.string().max(256).default(''), agent: Agent, cwd: z.string().min(1).max(4096), mode: Mode.default('read-only'), enabled: z.boolean() }).strict();
+export interface AgentWechatRequest { binding: z.infer<typeof Binding>; senderId: string; messageId: string; mentioned: boolean }
 const Settings = z.object({ paths: z.object({ codex: z.string().max(4096).default(''), claude: z.string().max(4096).default('') }).default({ codex: '', claude: '' }), bindings: z.array(Binding).max(128).default([]), stopped: z.boolean().default(false) });
 type AgentId = z.infer<typeof Agent>;
 type State = 'starting' | 'running' | 'approval' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
@@ -26,7 +27,7 @@ export interface AgentWorkItem { id: string; type: string; title: string; state:
 export interface AgentWorkspace { id: string; name: string; cwd: string; managed: boolean }
 export interface AgentConversation { id: string; workspaceId: string; title: string; agent: AgentId; mode: z.infer<typeof Mode>; source: string; createdAt: number; updatedAt: number; customTitle?: boolean; archivedAt?: number }
 export interface AgentSkill { name: string; description: string; path: string; scope: string; enabled: boolean }
-export interface AgentTask { id: string; agent: AgentId; cwd: string; prompt: string; mode: z.infer<typeof Mode>; state: State; createdAt: number; endedAt?: number; threadId?: string; error?: string; result: string; source: string; events: AgentEvent[]; conversationId?: string; resumeTaskId?: string; requestId?: string; skillPaths?: string[]; items?: AgentWorkItem[]; plan?: { step: string; status: string }[]; question?: { id: string; questions: z.infer<typeof Questions> }; approval?: { id: string; kind: string; detail: string } }
+export interface AgentTask { id: string; agent: AgentId; cwd: string; prompt: string; mode: z.infer<typeof Mode>; state: State; createdAt: number; endedAt?: number; threadId?: string; error?: string; result: string; source: string; events: AgentEvent[]; conversationId?: string; resumeTaskId?: string; requestId?: string; skillPaths?: string[]; items?: AgentWorkItem[]; plan?: { step: string; status: string }[]; question?: { id: string; questions: z.infer<typeof Questions> }; approval?: { id: string; kind: string; detail: string }; wechat?: AgentWechatRequest }
 export interface AgentConnection { id: AgentId | 'dsh'; name: string; path: string; installed: boolean; version?: string; auth: 'unknown' | 'authenticated' | 'required'; error?: string; checkedAt?: number; transport: string; capabilities: string[] }
 const active = (t: AgentTask) => ['starting', 'running', 'approval'].includes(t.state);
 const text = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value) ?? '';
@@ -69,6 +70,7 @@ class CodexRpc {
 }
 
 export class LocalAgents {
+  replyHandler?: (task: AgentTask, signal: AbortSignal, valid: () => boolean) => Promise<{ serverMessageIds?: string[] }>;
   settings: z.infer<typeof Settings>;
   tasks: AgentTask[];
   workspaces: AgentWorkspace[];
@@ -84,6 +86,7 @@ export class LocalAgents {
   private owners = new Map<string, { stop: () => void; approve?: (accept: boolean) => void; answer?: (answers: Record<string, { answers: string[] }>) => void }>();
   private connections?: AgentConnection[];
   private seen = new Set<string>();
+  private replies = new Map<string, { controller: AbortController; finished: Promise<void> }>();
   constructor(readonly directory: string, private changed: (task: AgentTask) => void = () => {}, private canRun: (source: string) => boolean = () => true) {
     mkdirSync(directory, { recursive: true }); this.file = path.join(directory, 'settings.json');
     this.settings = Settings.parse(existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {});
@@ -180,7 +183,31 @@ export class LocalAgents {
     if (!this.timer) this.timer = setTimeout(() => this.flush(), 300);
     this.changed(t);
   }
-  private finish(t: AgentTask, state: State, error?: string) { if (!active(t)) return; t.state = state; t.endedAt = Date.now(); t.error = error; delete t.approval; delete t.question; this.event(t, 'state', error ?? state); this.owners.get(t.id)?.stop(); this.owners.delete(t.id); this.flush(); }
+  private finish(t: AgentTask, state: State, error?: string) {
+    if (!active(t)) return;
+    t.state = state; t.endedAt = Date.now(); t.error = error; delete t.approval; delete t.question;
+    this.event(t, 'state', error ?? state); this.owners.get(t.id)?.stop(); this.owners.delete(t.id); this.flush();
+    if (state !== 'completed' || !t.wechat || !t.result.trim() || !this.replyHandler) return;
+    if (!this.replyAllowed(t)) { this.event(t, 'wechat-reply', { delivery: 'cancelled', detail: '任务完成时回复授权已失效，结果保留在桌面' }); this.flush(); return; }
+    const controller = new AbortController(), valid = () => this.replyAllowed(t);
+    const finished = Promise.resolve().then(async () => {
+      if (!valid()) controller.abort();
+      controller.signal.throwIfAborted();
+      const result = await this.replyHandler!(t, controller.signal, valid);
+      this.event(t, 'wechat-reply', { delivery: 'server-ack', ids: result.serverMessageIds });
+    }).catch(error => {
+      this.event(t, 'wechat-reply', { delivery: controller.signal.aborted || !valid() || error?.name === 'AbortError' ? 'cancelled' : 'unknown', detail: '微信回复未完成，未自动重发；执行结果保留在桌面' });
+    }).finally(() => { this.replies.delete(t.id); this.flush(); });
+    this.replies.set(t.id, { controller, finished });
+  }
+  private replyAllowed(t: AgentTask) {
+    const request = t.wechat, b = request?.binding;
+    if (!b || t.source !== 'wechat:' + b.id || this.settings.stopped || !this.canRun(t.source)) return false;
+    const current = this.settings.bindings.find(x => x.id === b.id);
+    return !!current?.enabled && JSON.stringify(current) === JSON.stringify(b) && t.agent === b.agent && t.cwd === b.cwd && t.mode === b.mode &&
+      (b.peerId.endsWith('@chatroom') ? request.mentioned && b.senderId === request.senderId : request.senderId === b.peerId);
+  }
+  cancelInvalidReplies() { for (const [id, reply] of this.replies) if (!this.replyAllowed(this.get(id))) reply.controller.abort(); }
   save(raw: unknown) {
     const next = Settings.parse(raw), previous = this.settings;
     for (const [id,p] of Object.entries(next.paths)) if (p) executable(p, id as AgentId);
@@ -192,6 +219,7 @@ export class LocalAgents {
       const old = previous.bindings.find(b => 'wechat:'+b.id === t.source);
       if (next.stopped || t.source.startsWith('wechat:') && (!channel?.enabled || JSON.stringify(channel) !== JSON.stringify(old))) this.cancel(t.id);
     }
+    this.cancelInvalidReplies();
     return next;
   }
   async discover(refresh = false) {
@@ -218,10 +246,10 @@ export class LocalAgents {
   }
   list() { return this.tasks.slice(-200).reverse().map(({ events, result, items, plan, question, ...t }) => ({ ...t, prompt: t.prompt.slice(0, 200), eventCount: events.at(-1)?.seq ?? 0 })); }
   get(id: string) { const t = this.tasks.find(t => t.id === id); if (!t) throw new Error('任务不存在'); return t; }
-  async start(raw: unknown, source = 'desktop') {
-    return this.launch(TaskInput.parse(raw), source);
+  async start(raw: unknown, source = 'desktop', wechat?: AgentWechatRequest) {
+    return this.launch(TaskInput.parse(raw), source, wechat);
   }
-  private async launch(input: z.infer<typeof TaskInput>, source: string) {
+  private async launch(input: z.infer<typeof TaskInput>, source: string, wechat?: AgentWechatRequest) {
     input.cwd = checkDirectory(input.cwd);
     const previous = input.resumeTaskId ? this.get(input.resumeTaskId) : undefined;
     if (previous) {
@@ -248,13 +276,14 @@ export class LocalAgents {
     if (previous && (active(previous) || !previous.threadId || previous.agent !== input.agent || previous.cwd !== input.cwd || previous.mode !== input.mode || previous.source !== source)) throw new Error('只能续接本应用同目录、同权限、同来源的已结束会话');
     if (!input.conversationId) { const workspace = this.workspaces.find(w => w.cwd === input.cwd) ?? this.addWorkspace(input.cwd, path.basename(input.cwd) || input.cwd); input.conversationId = this.createConversation({ workspaceId: workspace.id, agent: input.agent, mode: input.mode }, source).id; }
     const conversation = this.conversations.find(c => c.id === input.conversationId)!; conversation.updatedAt = Date.now(); this.contextDirty = true; if (!conversation.customTitle && !this.tasks.some(t => t.conversationId === conversation.id)) conversation.title = input.prompt.slice(0, 60);
-    const task: AgentTask = { id: randomUUID(), ...input, state: 'starting', createdAt: Date.now(), result: '', source, events: [], items: [] };
+    const task: AgentTask = { id: randomUUID(), ...input, state: 'starting', createdAt: Date.now(), result: '', source, events: [], items: [], ...(wechat ? { wechat } : {}) };
     this.tasks.push(task); this.event(task, 'submitted', { agent: input.agent, cwd: input.cwd, mode: input.mode, source }); this.flush();
     void (input.agent === 'codex' ? this.codex(task, connection.path, previous?.threadId) : this.claude(task, connection.path, previous?.threadId)).catch(e => this.finish(task, 'failed', String(e)));
     return task;
   }
   private async codex(t: AgentTask, file: string, resume?: string) {
     const approvals: { id: string | number; method: string; params: unknown }[] = [];
+    let finalText = '';
     const presentApproval = () => {
       const next = approvals[0]; if (!next || !active(t)) return;
       const params = next.params as Record<string, unknown>;
@@ -281,8 +310,8 @@ export class LocalAgents {
         return;
       }
       if (method === 'item/agentMessage/delta') { t.result = (t.result + (p.delta ?? '')).slice(-512000); this.event(t, 'output', p.delta); }
-      else if (method === 'turn/completed') { const status = p.turn?.status; this.finish(t, status === 'completed' ? 'completed' : status === 'interrupted' ? 'cancelled' : 'failed', p.turn?.error?.message); }
-      else if (method === 'item/completed' && p.item?.type === 'agentMessage') { t.result = p.item.text ?? t.result; this.event(t, 'message', p.item.text); }
+      else if (method === 'turn/completed') { const status = p.turn?.status; if (t.wechat && status === 'completed') t.result = finalText; this.finish(t, status === 'completed' ? 'completed' : status === 'interrupted' ? 'cancelled' : 'failed', p.turn?.error?.message); }
+      else if (method === 'item/completed' && p.item?.type === 'agentMessage') { t.result = p.item.text ?? t.result; if (p.item.phase !== 'commentary') finalText = p.item.text ?? ''; this.event(t, 'message', p.item.text); }
       else if ((method === 'item/started' || method === 'item/completed') && p.item && !['agentMessage', 'reasoning', 'userMessage'].includes(p.item.type)) { this.workItem(t, p.item, method === 'item/completed'); this.event(t, method, p); }
       else if (method === 'turn/plan/updated') { const plan = z.array(z.object({ step: z.string(), status: z.string() })).safeParse(p.plan); if (plan.success) t.plan = plan.data; this.event(t, method, p); }
       else if (method === 'item/commandExecution/outputDelta') { const item = t.items?.find(i => i.id === p.itemId); if (item) item.output = (item.output + text(p.delta)).slice(-16000); this.event(t, 'tool-output', p.delta); }
@@ -332,18 +361,22 @@ export class LocalAgents {
   answer(id: string, raw: unknown) { const input = z.object({ questionId: z.string(), answers: z.record(z.string(), z.array(z.string().trim().min(1).max(4096)).min(1).max(1)) }).strict().parse(raw), t = this.get(id), owner = this.owners.get(id); if (t.state !== 'approval' || !t.question || t.question.id !== input.questionId || !owner?.answer) throw new Error('此问题已失效'); if (Object.keys(input.answers).length !== t.question.questions.length || t.question.questions.some(q => !input.answers[q.id])) throw new Error('请回答所有问题'); if (t.question.questions.some(q => q.options?.length && !q.isOther && !q.options.some(o => o.label === input.answers[q.id][0]))) throw new Error('请选择问题提供的有效选项'); const answer = owner.answer; delete owner.answer; answer(Object.fromEntries(Object.entries(input.answers).map(([key, answers]) => [key, { answers }]))); return t; }
   cancel(id: string) { const t = this.get(id); this.finish(t, 'cancelled', '管理员取消；已发生的文件修改或外部操作不会回滚'); return t; }
   receive(m: { id: string; peerId: string; sender: { id: string }; direction: string; partial?: boolean; time: number; message: any[] }, accountId: string, authorized: boolean) {
-    const content = m.message.filter(s => s.type === 'text').map(s => s.data.text).join('').trim();
+    const group = m.peerId.endsWith('@chatroom'),
+      mentioned = group && m.message.some(s => s.type === 'at' && s.data.qq === accountId);
+    let content = m.message.filter(s => s.type === 'text').map(s => s.data.text).join('').trim();
+    // Native 3.9 AddMsg keeps the display mention in the text segment even
+    // though the mention is also present as a structured at-segment.
+    if (group) content = content.replace(/^@[^\s\u2005]+\s*/u, '').trim();
     if (!content.startsWith('/agent ')) return false;
     const key = accountId + ':' + m.id;
     if (this.seen.has(key)) return true;
     this.seen.add(key); if (this.seen.size > 5000) this.seen.delete(this.seen.values().next().value!);
     if (!authorized || this.settings.stopped || m.direction !== 'incoming' || m.partial || m.sender.id === accountId || Date.now() - m.time * 1000 > 60000 || m.time * 1000 < this.startedAt - 1000) return true;
-    const group = m.peerId.endsWith('@chatroom');
-    if (group && !m.message.some(s => s.type === 'at' && s.data.qq === accountId)) return true;
+    if (group && !mentioned) return true;
     const b = this.settings.bindings.find(b => b.enabled && b.accountId === accountId && b.peerId === m.peerId && (group ? b.senderId === m.sender.id : m.sender.id === m.peerId));
-    if (b) void this.start({ agent: b.agent, cwd: b.cwd, mode: b.mode, prompt: content.slice(7) }, 'wechat:' + b.id).catch(e => { const t: AgentTask = { id: randomUUID(), agent: b.agent, cwd: b.cwd, mode: b.mode, prompt: content.slice(7), source: 'wechat:' + b.id, state: 'failed', createdAt: Date.now(), endedAt: Date.now(), result: '', error: String(e), events: [] }; this.tasks.push(t); this.event(t, 'rejected', String(e)); });
+    if (b) void this.start({ agent: b.agent, cwd: b.cwd, mode: b.mode, prompt: content.slice(7) }, 'wechat:' + b.id, { binding: structuredClone(b), senderId: m.sender.id, messageId: m.id, mentioned: group && m.message.some(s => s.type === 'at' && s.data.qq === accountId) }).catch(e => { const t: AgentTask = { id: randomUUID(), agent: b.agent, cwd: b.cwd, mode: b.mode, prompt: content.slice(7), source: 'wechat:' + b.id, state: 'failed', createdAt: Date.now(), endedAt: Date.now(), result: '', error: String(e), events: [] }; this.tasks.push(t); this.event(t, 'rejected', String(e)); });
     return true;
   }
   private startedAt = Date.now();
-  async close() { for (const t of this.tasks) if (active(t)) this.cancel(t.id); this.flush(); }
+  async close() { for (const t of this.tasks) if (active(t)) this.cancel(t.id); for (const reply of this.replies.values()) reply.controller.abort(); await Promise.allSettled([...this.replies.values()].map(r => r.finished)); this.flush(); }
 }

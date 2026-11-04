@@ -61,6 +61,10 @@ export class OneBotServer {
         const store = new ProductStore(path.join(options.stateDir ?? path.join(options.root, '.cache/assistant'), 'product.json'), this.ai.store.value);
         const runtime = new ProductRuntime(store, this.ai, backend, options.root, r => this.uiBroadcast({ type: 'generation', data: r }));
         this.ai.product = runtime; this.product = new ProductService(store, runtime);
+        if (this.agents) this.agents.replyHandler = (task, signal, valid) => {
+          const request = task.wechat!;
+          return runtime.sendAgentReply({ accountId: request.binding.accountId, peerId: request.binding.peerId, senderId: request.senderId, messageId: request.messageId, mentioned: request.mentioned }, task.result, signal, valid);
+        };
         this.ai.localAgentHandler = event => {
           if (event.type !== 'event.message') return false;
           const c = this.ai!.store.value, account = this.ai!.accountId(), m = event.payload;
@@ -89,6 +93,7 @@ export class OneBotServer {
   }
   private onEvent(event: BridgeEvent) {
     if (event.type === 'event.runtime') {
+      this.agents?.cancelInvalidReplies();
       if (!this.backend.status().online) { this.router.selfId = undefined; if (this.reverse.size) this.reconnectReverse(); }
       else this.refreshAccount();
       this.uiBroadcast({ type: 'status', data: this.runtimeStatus() }); return;
@@ -220,7 +225,7 @@ export class OneBotServer {
       if (url.pathname === '/webui/api/status') { send(200, this.runtimeStatus()); return; }
       if (url.pathname === '/webui/api/login') {
         if (!this.login) throw new BridgeError('ERR_BACKEND', '此后端不支持扫码');
-        if (req.method === 'POST') { const body = await this.readBody(req); this.ai?.configure({ enabled: false }); send(200, this.login.start(body.replace === true)); }
+        if (req.method === 'POST') { const body = await this.readBody(req), status = await this.login.start(body.replace === true); this.ai?.configure({ enabled: false }); send(200, status); }
         else send(200, this.login.status()); return;
       }
       if (url.pathname === '/webui/api/login/cancel' && req.method === 'POST') { await this.login?.cancel(); send(200, this.login?.status()); return; }
@@ -242,7 +247,10 @@ export class OneBotServer {
       if (url.pathname === '/webui/api/runtime' && req.method === 'POST') {
         if (!(this.backend instanceof ProtocolBackend)) throw new BridgeError('ERR_BACKEND', '非协议后端'); const p = await this.readBody(req);
         if (p.action === 'stop') { this.ai?.configure({ enabled: false }); await this.login?.cancel(); await this.backend.disconnect(); }
-        else if (p.action === 'start') await this.backend.start(); else throw new BridgeError('ERR_PARAMS', '未知运行操作');
+        else if (p.action === 'start') {
+          if (this.login?.status().running) throw new BridgeError('ERR_LOGIN_BUSY', '扫码登录尚未完成，请先完成或取消扫码');
+          await this.backend.start();
+        } else throw new BridgeError('ERR_PARAMS', '未知运行操作');
         send(200, this.runtimeStatus()); return;
       }
       if (url.pathname === '/webui/api/session') {

@@ -42,29 +42,36 @@ def main():
     qrlogin.ROOT = directory
     trace = Trace(directory / "trace.json")
     target = {"host": qrlogin.wire39.SHORT_HOST, "idc": args.idc}
+    stage = "GetLoginQRCode"
     try:
         # Existing helpers occasionally print server data. Only allow structured,
         # whitelisted status events to cross the process boundary.
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             for refresh in range(9):  # Same initial QR + eight refreshes as baseline.
                 try:
+                    stage = "GetLoginQRCode"
                     challenge, _ = qrlogin.get_challenge(trace, target)
+                    stage = "QRImage"
                     image = challenge.save_image(directory)
                     image = qrlogin.save_scan_image(image) or image
                     emit("waiting", imageFile=str(image), refresh=refresh,
                          pollInterval=challenge.poll_interval,
                          expiresAt=int((time.time() + max(0, challenge.expires_at - time.monotonic())) * 1000),
                          scanBefore=int((time.time() + min(240, max(0, challenge.expires_at - time.monotonic()))) * 1000))
+                    stage = "CheckLoginQRCode"
                     notice = qrlogin.poll(target, challenge, trace)
                     break
                 except qrlogin.qa.AuthError as exc:
                     if "expired" not in str(exc) or refresh >= 8:
                         raise
                     emit("expired", refresh=refresh)
+            stage = "ManualAuth"
             result, last = qrlogin.run_manual_auth(challenge, notice, trace, target)
+            stage = "SecAutoAuth"
             result, meta = qrlogin.run_sec_auto_auth(result, last["meta"], trace, target)
             # run_sec_auto_auth returns the response Pack metadata separately.
             # The accepted helper retains raw response in its private evidence.
+            stage = "SessionHandoff"
             response = (directory / "analysis/wechat39/evidence/edge_secautoauth_response.bin").read_bytes()
             endpoint = qrlogin.longlink_endpoint(response)
             session = directory / "session.json"
@@ -78,8 +85,20 @@ def main():
             emit("session-ready", sessionFile=str(session))
     except Exception as exc:
         # Do not leak server messages, temporary passwords, tokens or response hex.
-        trace.add("ManagedLogin", "failed", detail={"error_type": type(exc).__name__})
-        emit("failed", error="登录失败（%s），请检查本地私有 trace 后重新扫码；未自动重试认证" % type(exc).__name__)
+        ret = getattr(exc, "ret", None)
+        qr_states = [event["state"] for event in trace.events
+                     if event["stage"] == "CheckLoginQRCode"
+                     and event["state"] in ("waiting", "scanned", "confirmed", "expired", "cancelled")]
+        diagnostic = {"stage": stage, "ret": ret, "error_type": type(exc).__name__,
+                      "qr_state": qr_states[-1] if qr_states else None}
+        qrlogin.qa._atomic_json(directory / "diagnostic.json", diagnostic)
+        trace.add("ManagedLogin", "failed", ret=ret, detail=diagnostic)
+        labels = {"GetLoginQRCode": "获取二维码", "QRImage": "处理二维码图片",
+                  "CheckLoginQRCode": "轮询扫码状态", "ManualAuth": "扫码后认证",
+                  "SecAutoAuth": "建立登录会话", "SessionHandoff": "保存会话凭据"}
+        code = "，ret=%d" % ret if ret is not None else "，无返回码"
+        emit("failed", error="微信登录失败：%s（%s%s，%s）。未自动重试认证；请提供此错误信息排查。" % (
+            labels[stage], stage, code, type(exc).__name__))
         return 1
     return 0
 

@@ -21,5 +21,6 @@ release/
 .env.*
 !.env.example
 *.log
+runtime/wechat39-engine/
 *.pem
 *.key

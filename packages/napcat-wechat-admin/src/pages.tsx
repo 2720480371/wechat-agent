@@ -401,7 +401,7 @@ export function Account() {
       <div className="account-grid">
         <section className="qr-panel">
           <h2>{!l?.running && s?.online ? '微信已连接' : loginNames[l?.state || "idle"] || "正在读取登录状态…"}</h2>
-          <div className="qr-stage">
+          {l?.state !== "failed" && <div className="qr-stage">
             {l?.image && ["waiting", "scanned"].includes(l.state) ? (
               <img
                 src={l.image}
@@ -423,18 +423,14 @@ export function Account() {
                     ? "正在获取登录二维码…"
                     : s?.online
                       ? "当前账号已在线"
-                      : "获取二维码后，用微信扫一扫"}
+                      : "用微信扫一扫摄像头扫描"}
                 </p>
               </div>
             )}
-          </div>
-          {l?.scanBefore && l.state === "waiting" && (
+          </div>}
+          {l?.state === "waiting" && (
             <p className="text-sm text-muted-foreground">
-              建议在{" "}
-              {new Date(l.scanBefore).toLocaleTimeString("zh-CN", {
-                hour12: false,
-              })}{" "}
-              前扫码。
+              请用微信扫一扫摄像头扫描电脑屏幕，不支持相册识别。
             </p>
           )}
           <div className="flex flex-wrap justify-center gap-3 mt-5">
@@ -503,13 +499,13 @@ export function Account() {
           <details className="advanced-panel">
             <summary>连接详情</summary>
             <dl className="detail-list"><div><dt>登录进程</dt><dd>{l?.running ? `运行中 · PID ${l.pid ?? '—'}` : '未运行'}</dd></div><div><dt>二维码轮询间隔</dt><dd>{l?.pollInterval ? `${l.pollInterval} 秒` : '暂无二维码'}</dd></div></dl>
-            <p>使用独立协议会话，不操作微信客户端。凭据失效后需重新扫码。</p>
+            <p>扫码后自动连接个人微信。登录凭据失效时可重新扫码。</p>
           </details>
           <details className="advanced-panel">
             <summary>导入会话凭据</summary>
             <p>
-              attached-token 不带 body_key；独立扫码凭据必须使用 SessionKey 作为
-              body_key。只导入已确认属于此账号的同步游标。
+              attached-token 不带 body_key/s08；独立扫码凭据必须同时包含本次会话
+              捕获的 body_key 与 s08。只导入已确认属于此账号的同步游标。
             </p>
             <label htmlFor="session-json">会话 JSON</label>
             <Textarea

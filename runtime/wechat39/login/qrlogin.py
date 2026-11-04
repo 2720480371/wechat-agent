@@ -141,10 +141,16 @@ def save_scan_image(path, target=1200):
 
 
 def get_challenge(trace, target):
-    plain, meta = wire39.cgi_call_http(502, GET_PATH, get_qr_request(),
-                                       host=target["idc"], uin=0, cookie=b"",
-                                       encoder_version=LOGIN_ENCODER_VERSION)
-    challenge = qa.QRChallenge.parse(plain)
+    plain = None
+    try:
+        plain, meta = wire39.cgi_call_http(502, GET_PATH, get_qr_request(),
+                                           host=target["idc"], uin=0, cookie=b"",
+                                           encoder_version=LOGIN_ENCODER_VERSION)
+        challenge = qa.QRChallenge.parse(plain)
+    except Exception as exc:
+        trace.add("GetLoginQRCode", "halted", ret=getattr(exc, "ret", None),
+                  response=plain, detail={"error_type": type(exc).__name__})
+        raise
     trace.add("GetLoginQRCode", "accepted", ret=0, response=plain,
               detail={"uuid": challenge.uuid,
                       "notify_key_len": len(challenge.notify_key),
@@ -214,6 +220,13 @@ def run_manual_auth(challenge, notice, trace, target):
             encoder_version=LOGIN_ENCODER_VERSION)
         last["plain"] = plain
         last["meta"] = meta
+        # Retain rejected responses too: the guard raises before the success path.
+        # These bytes can contain credentials and must stay in this private run.
+        try:
+            _evidence().joinpath("edge_manualauth_response.bin").write_bytes(plain)
+        except OSError as exc:
+            trace.add("ManualAuth", "evidence_write_failed",
+                      detail={"error_type": type(exc).__name__})
         try:
             _evidence().joinpath("edge_manualauth_meta.json").write_text(
                 json.dumps({"idc": target["idc"], "uin": meta.get("uin"),
@@ -235,10 +248,6 @@ def run_manual_auth(challenge, notice, trace, target):
         return True
 
     response = qa.ManualAuthGuard(trace).execute(send, switch_idc)
-    try:
-        _evidence().joinpath("edge_manualauth_response.bin").write_bytes(response)
-    except OSError:
-        pass
     return manualauth.parse_auth_response(response, state["client"]), last
 
 
@@ -265,6 +274,11 @@ def run_sec_auto_auth(result, meta, trace, target):
             request, host=target["idc"], uin=result["uin"],
             token=meta.get("cookie") or b"")
         state["plain"], state["meta"] = plain, meta2
+        try:
+            _evidence().joinpath("edge_secautoauth_response.bin").write_bytes(plain)
+        except OSError as exc:
+            trace.add("SecAutoAuth", "evidence_write_failed",
+                      detail={"error_type": type(exc).__name__})
         ret, message = wire39.base_response(plain)
         print("SecAutoAuth attempt=%d host=%s req=%dB ret=%d bytes=%d "
               "message=%r" % (attempts[0], target["idc"], len(request), ret,
@@ -272,10 +286,9 @@ def run_sec_auto_auth(result, meta, trace, target):
         sys.stdout.flush()
         if ret not in (0, -301):
             trace.add("SecAutoAuth", "aborted", ret=ret, response=plain,
-                      detail={"attempt": attempts[0], "idc": target["idc"],
-                              "message": message})
+                      detail={"attempt": attempts[0], "idc": target["idc"]})
             raise qa.AuthError(
-                "SecAutoAuth ret=%d (%r); no retry" % (ret, message))
+                "SecAutoAuth ret=%d (%r); no retry" % (ret, message), ret=ret)
         return ret, plain
 
     ret, plain = send()
@@ -283,7 +296,7 @@ def run_sec_auto_auth(result, meta, trace, target):
         nodes = qa.parse_idc_redirect(plain)
         host = pick_short_host(nodes)
         if not host or host == target["idc"]:
-            raise qa.AuthError("SecAutoAuth -301 but no new IDC node")
+            raise qa.AuthError("SecAutoAuth -301 but no new IDC node", ret=ret)
         print("SecAutoAuth IDC redirect: %s -> %s" % (target["idc"], host))
         target["idc"] = host
         ret, plain = send()
@@ -292,13 +305,9 @@ def run_sec_auto_auth(result, meta, trace, target):
                       detail={"attempt": attempts[0], "idc": target["idc"]})
             raise qa.AuthError(
                 "SecAutoAuth ret=%d after the single -301 resend; no retry"
-                % ret)
+                % ret, ret=ret)
     trace.add("SecAutoAuth", "accepted", ret=0, response=plain,
               detail={"attempt": attempts[0], "idc": target["idc"]})
-    try:
-        _evidence().joinpath("edge_secautoauth_response.bin").write_bytes(plain)
-    except OSError:
-        pass
     return manualauth.parse_auth_response(plain, state["client"]), state["meta"]
 
 

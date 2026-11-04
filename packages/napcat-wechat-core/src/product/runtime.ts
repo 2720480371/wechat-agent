@@ -286,6 +286,31 @@ export class ProductRuntime {
       ? this.ai.store.value.groupMention
       : this.ai.store.value.privateMode !== "off";
   }
+  async sendAgentReply(request: { accountId: string; peerId: string; senderId: string; messageId: string; mentioned: boolean }, text: string, cancel: AbortSignal, authorized: () => boolean) {
+    const policy = this.binding(request.accountId, request.peerId),
+      s: Scope = { ...request, botId: policy?.botId || this.store.value.settings.defaultBotId, mode: "live" },
+      controller = new AbortController(), signal = AbortSignal.any([controller.signal, cancel]),
+      revision = this.store.value.revision;
+    this.controllers.set(controller, s);
+    const check = () => {
+      if (!authorized() || revision !== this.store.value.revision || !this.allowed(s) || (s.peerId.endsWith("@chatroom") && !request.mentioned)) controller.abort();
+      signal.throwIfAborted();
+    };
+    try {
+      check();
+      const bot = this.resolve(s.accountId, s.peerId, s.botId), parts = splitWechat(wechatText(text), bot.output.segmentBytes);
+      if (!parts.length || parts.length > bot.output.maxSegments) throw new BridgeError("ERR_REPLY_SEGMENTS", "本地 Agent 最终回复为空或超过当前分段上限，未发送");
+      const serverMessageIds: string[] = [];
+      for (const [i, part] of parts.entries()) {
+        if (i) await sleep(bot.output.intervalMs, undefined, { signal });
+        check();
+        const ack = await this.backend.sendMessage({ chatType: s.peerId.endsWith("@chatroom") ? "group" : "private", peerId: s.peerId, message: [{ type: "text", data: { text: part } }] }, signal);
+        serverMessageIds.push(...ack.serverMessageIds ?? []);
+        this.ai.activity.add({ stage: "sent", accountId: s.accountId, peerId: s.peerId, messageId: s.messageId, detail: "本地 Agent 最终回复已获微信服务端确认", result: { serverMessageIds: ack.serverMessageIds } });
+      }
+      return { serverMessageIds };
+    } finally { this.controllers.delete(controller); }
+  }
   onEvent(e: BridgeEvent) {
     if (e.type !== "event.message") return;
     const m = e.payload,

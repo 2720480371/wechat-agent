@@ -1,6 +1,6 @@
 {
   "name": "wechat-agent",
-  "version": "0.3.5",
+  "version": "0.3.6-rc.3",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -20,6 +20,8 @@
     "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1",
     "serve": "npm run build && node packages/napcat-wechat-launcher/dist/cli.js serve",
     "desktop": "electron desktop/main.cjs",
+    "engine:prepare": "node scripts/prepare-wechat-engine.mjs",
+    "audit:runtime": "node scripts/audit-wechat-runtime.mjs",
     "desktop:build": "node scripts/build-desktop.mjs"
   },
   "devDependencies": {

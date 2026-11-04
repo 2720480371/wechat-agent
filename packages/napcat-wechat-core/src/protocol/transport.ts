@@ -13,12 +13,18 @@ export class LonglinkTransport {
   tx = 0; rx = 0; latencyMs: number | null = null; connectedAt?: number; lastRxAt?: number;
   get connected() { return !!this.socket && !this.socket.destroyed && !this.socket.connecting; }
   constructor(private credential: Credential, private timeoutMs: number, private notify: () => void) {}
-  private get bodyKey(): Buffer | undefined {
-    return this.credential.body_key ? Buffer.from(this.credential.body_key, 'hex') : undefined;
+  private frameMaterial(): { key?: Buffer; s08?: Buffer } {
+    if (!this.credential.body_key && !this.credential.s08) return {};
+    if (!this.credential.body_key || !this.credential.s08)
+      throw new BridgeError('ERR_CREDENTIAL', 'QR session requires both body_key and s08');
+    return {
+      key: Buffer.from(this.credential.body_key, 'hex'),
+      s08: Buffer.from(this.credential.s08, 'hex'),
+    };
   }
-  async connect(host: string) {
+  async connect(host: string, port = this.credential.port) {
     this.close(); this.buffer = Buffer.alloc(0);
-    const socket = createConnection({ host, port: this.credential.port }); this.socket = socket;
+    const socket = createConnection({ host, port }); this.socket = socket;
     socket.setNoDelay(true); socket.setKeepAlive(true, 30000);
     socket.on('error', () => {});
     socket.on('close', () => { if (this.socket === socket) this.failPending(new BridgeError('ERR_CONNECTION_CLOSED', 'Longlink closed; unacknowledged sends have unknown delivery and are not retried')); });
@@ -48,7 +54,8 @@ export class LonglinkTransport {
       if (!pending || frame.readUInt32BE(8) !== (RESPONSE | WIRE[pending.cmd])) { this.notify(); continue; }
       clearTimeout(pending.timer); this.pending.delete(seq);
       try {
-        const decoded = decodeFrame(frame, this.bodyKey);
+        const material = this.frameMaterial();
+        const decoded = decodeFrame(frame, material.key, material.s08);
         if (decoded.uin !== this.credential.uin || decoded.innerCmd !== pending.cmd) throw new BridgeError('ERR_PROTOCOL', 'Longlink response account/command mismatch');
         this.latencyMs = Date.now() - pending.at; pending.resolve(decoded.body);
       } catch (error) { pending.reject(error instanceof Error ? error : new Error('Invalid response')); throw error; }
@@ -57,7 +64,8 @@ export class LonglinkTransport {
   request(cmd: number, body: Buffer): Promise<Buffer> {
     if (!this.connected) return Promise.reject(new BridgeError('ERR_BACKEND_OFFLINE', 'Longlink is not connected'));
     const seq = this.sequence = (this.sequence + 1) >>> 0;
-    const frame = encodeFrame(cmd, body, this.credential.uin, this.credential.token, seq, this.bodyKey);
+    const material = this.frameMaterial();
+    const frame = encodeFrame(cmd, body, this.credential.uin, this.credential.token, seq, material.key, material.s08);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(seq);

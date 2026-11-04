@@ -3,14 +3,22 @@ import { deflateSync, inflateSync } from 'node:zlib';
 import { BridgeError } from '@napcat-wechat/protocol';
 
 // Ported from wechat39/proto/longlink.py; REPORT40 is the wire authority.
-const KEY = Buffer.from('qmjzZcR^=mN2a(ed');
-const S08 = Buffer.from('f9e4a2cf206681961c1a35aa4b24cf53', 'hex');
+// These observed values are only for attached-token sessions. QR sessions
+// must supply the per-login body key and checksum material.
+export const DEFAULT_KEY = Buffer.from('qmjzZcR^=mN2a(ed');
+export const DEFAULT_S08 = Buffer.from('f9e4a2cf206681961c1a35aa4b24cf53', 'hex');
 export const MAGIC = 0x00100001;
 export const RESPONSE = 0x3b9aca00;
 export const WIRE: Record<number, number> = { 522: 0xed, 138: 0x79, 518: 0xee };
 export const MAX_FRAME = 16 * 1024 * 1024;
 export type Field = { tag: number; wire: number; value: Buffer | bigint };
 const fail = (message: string): never => { throw new BridgeError('ERR_PROTOCOL', message); };
+export function compactStatus(frame: Buffer): number | undefined {
+  if (frame.length < 23 || frame.readUInt32BE(4) !== MAGIC) return;
+  const body = frame.subarray(16), headerLength = body[1] >> 2;
+  if (body[0] !== 0x7e || headerLength < 3 || body.length < headerLength + 4) return;
+  return body.readInt32BE(headerLength);
+}
 export function vi(value: number | bigint): Buffer {
   let n = BigInt.asUintN(64, BigInt(value)); const bytes: number[] = [];
   do { const b = Number(n & 127n); n >>= 7n; bytes.push(b | (n ? 128 : 0)); } while (n);
@@ -75,21 +83,34 @@ function adler(b: Buffer, seed = 1) {
   for (const v of b) { a = (a + v) % 65521; c = (c + a) % 65521; }
   return ((c << 16) | a) >>> 0;
 }
-function checksum(pt: Buffer, uin: number) {
-  const d = md5(Buffer.concat([u32(pt.length), S08, md5(Buffer.concat([u32(uin), S08]))]));
+function checksum(pt: Buffer, uin: number, s08: Buffer) {
+  const d = md5(Buffer.concat([u32(pt.length), s08, md5(Buffer.concat([u32(uin), s08]))]));
   return adler(pt, adler(d));
 }
-export function encodeFrame(cmd: number, pt: Buffer, uin: number, token: string, seq: number, key: Buffer = KEY): Buffer {
+function material(key?: Buffer, s08?: Buffer) {
+  const bodyKey = key ?? DEFAULT_KEY, checksumMaterial = s08 ?? DEFAULT_S08;
+  if (bodyKey.length !== 16) fail('body key must be 16 bytes');
+  if (!checksumMaterial.length) fail('s08 must be non-empty');
+  return { bodyKey, checksumMaterial };
+}
+export function encodeFrame(cmd: number, pt: Buffer, uin: number, token: string, seq: number, key?: Buffer, s08?: Buffer): Buffer {
+  const selected = material(key, s08);
   const compressed = deflateSync(pt, { level: 9 });
-  const cipher = createCipheriv('aes-128-cbc', key, key);
+  const cipher = createCipheriv('aes-128-cbc', selected.bodyKey, selected.bodyKey);
   const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
-  const header = Buffer.concat([Buffer.from([0xbf, 0, 0x5f]), u32(0xf2542033), u32(uin), Buffer.from(token, 'hex'), vi(cmd), vi(pt.length), vi(compressed.length), vi(0), vi(15), vi(checksum(pt, uin)), Buffer.from([0]), vi(0), Buffer.from([0, 0]), vi(0), Buffer.from([0, 0])]);
+  const header = Buffer.concat([Buffer.from([0xbf, 0, 0x5f]), u32(0xf2542033), u32(uin), Buffer.from(token, 'hex'), vi(cmd), vi(pt.length), vi(compressed.length), vi(0), vi(15), vi(checksum(pt, uin, selected.checksumMaterial)), Buffer.from([0]), vi(0), Buffer.from([0, 0]), vi(0), Buffer.from([0, 0])]);
   if (header.length > 63) fail('Longlink header too large');
   header[1] = (header.length << 2) | 1;
   return Buffer.concat([u32(16 + header.length + encrypted.length), u32(MAGIC), u32(WIRE[cmd] ?? cmd), u32(seq), header, encrypted]);
 }
-export function decodeFrame(frame: Buffer, key: Buffer = KEY): { cmd: number; seq: number; uin: number; innerCmd: number; body: Buffer } {
+export function decodeFrame(frame: Buffer, key?: Buffer, s08?: Buffer): { cmd: number; seq: number; uin: number; innerCmd: number; body: Buffer } {
+  const selected = material(key, s08);
   if (frame.length < 43 || frame.readUInt32BE(0) !== frame.length || frame.readUInt32BE(4) !== MAGIC) fail('Invalid longlink frame');
+  const status = compactStatus(frame);
+  if (status !== undefined) {
+    if (status === -13) throw new BridgeError('ERR_SESSION_EXPIRED', '微信会话已失效，请重新扫码登录', { ret: status });
+    throw new BridgeError('ERR_PROTOCOL', `Longlink compact status ${status}`, { ret: status });
+  }
   const b = frame.subarray(16), headerLength = b[1] >> 2;
   if (headerLength < 26 || headerLength > b.length || ![0xbf, 0xbe].includes(b[0])) fail('Invalid longlink body header');
   const uin = b.readUInt32BE(7); let i = 26;
@@ -98,12 +119,12 @@ export function decodeFrame(frame: Buffer, key: Buffer = KEY): { cmd: number; se
   const sum = b[0] === 0xbf ? next() : 0n;
   i++; next(); i += 2; next(); i += 2;
   if (i !== headerLength || rawLength > BigInt(MAX_FRAME) || compressedLength > BigInt(MAX_FRAME)) fail('Invalid longlink body lengths');
-  const cipher = createDecipheriv('aes-128-cbc', key, key);
+  const cipher = createDecipheriv('aes-128-cbc', selected.bodyKey, selected.bodyKey);
   const compressed = Buffer.concat([cipher.update(b.subarray(headerLength)), cipher.final()]);
   if (compressed.length !== Number(compressedLength)) fail('Longlink compressed length mismatch');
   const body = (b[1] & 3) === 1 ? inflateSync(compressed, { maxOutputLength: MAX_FRAME }) : compressed;
   if (body.length !== Number(rawLength)) fail('Longlink plaintext length mismatch');
-  if (sum !== 0n && Number(sum) !== checksum(body, uin)) fail('Longlink checksum mismatch');
+  if (sum !== 0n && Number(sum) !== checksum(body, uin, selected.checksumMaterial)) fail('Longlink checksum mismatch');
   return { cmd: frame.readUInt32BE(8), seq: frame.readUInt32BE(12), uin, innerCmd, body };
 }
 const MSG_SOURCE = '<msgsource>\n    <sec_msg_node>\n        <alnode>\n            <fr>1</fr>\n        </alnode>\n    </sec_msg_node>\n    <pua>1</pua>\n</msgsource>\n';

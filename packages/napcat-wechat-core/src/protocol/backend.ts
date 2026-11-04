@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { BridgeError, validateParams, type Backend, type BackendStatus, type ActionName, type Params, type Result, type BridgeEvent, type BridgeMessage, type Contact, type Group, type Member } from '@napcat-wechat/protocol';
+import { BridgeError, object, validateParams, type Backend, type BackendStatus, type ActionName, type Params, type Result, type BridgeEvent, type BridgeMessage, type Contact, type Group, type Member } from '@napcat-wechat/protocol';
 import { atomicJson, readJson, SessionStore, validateCredential, type Credential } from './session.js';
 import { bytes, commandFields, fields, fv, ld, num, signed, syncRequest, syncResponse, sendRequest, sendResponse, unstring } from './wire.js';
 import { LonglinkTransport } from './transport.js';
@@ -28,6 +28,7 @@ export class ProtocolBackend implements Backend {
   private lastSyncAt?: number;
   private lastHeartbeatAt?: number;
   private activeHost?: string;
+  private activePort?: number;
   private reconnects = 0;
   private tx = 0; private rx = 0; private sent = 0; private received = 0;
   private cache!: Cache;
@@ -69,7 +70,7 @@ export class ProtocolBackend implements Backend {
     const transport = this.transport;
     return { mode: this.mode, online: this.online && !!transport?.connected, good: this.online && !!transport?.connected && !this.lastError, hookCount: 0,
       diagnostics: { state: this.state, account: this.session.publicStatus().account, credentials: this.session.publicStatus(), lastError: this.lastError,
-        connection: { host: this.activeHost, port: this.session.value?.port, connected: !!transport?.connected, latencyMs: transport?.latencyMs ?? null, connectedAt: transport?.connectedAt, txFrames: this.tx + (transport?.tx ?? 0), rxFrames: this.rx + (transport?.rx ?? 0), reconnects: this.reconnects },
+        connection: { host: this.activeHost, port: this.activePort, connected: !!transport?.connected, latencyMs: transport?.latencyMs ?? null, connectedAt: transport?.connectedAt, txFrames: this.tx + (transport?.tx ?? 0), rxFrames: this.rx + (transport?.rx ?? 0), reconnects: this.reconnects },
         sync: { lastSyncAt: this.lastSyncAt, lastHeartbeatAt: this.lastHeartbeatAt, intervalMs: this.options.syncIntervalMs },
         cache: { contacts: this.cache.contacts.length, groups: this.cache.groups.length, members: this.cache.members.length, messages: this.messages.size, scope: 'protocol-observed-only' },
         sent: this.sent, received: this.received, sendQueue: this.sendPending, independent: true, loginSupported: true } };
@@ -89,15 +90,16 @@ export class ProtocolBackend implements Backend {
     let attempts = 0;
     while (!signal.aborted) {
       const c = this.session.value!;
-      const hosts = [...new Set([c.host, ...c.edges, '112.53.55.225', 'long.weixin.qq.com'])];
-      const host = hosts[attempts % hosts.length]; this.activeHost = host;
+      const endpoints = [...new Map([{ host: c.host, port: c.port }, ...c.edges, { host: 'long.weixin.qq.com', port: c.port }]
+        .map(endpoint => [`${endpoint.host}:${endpoint.port}`, endpoint])).values()];
+      const endpoint = endpoints[attempts % endpoints.length], host = endpoint.host; this.activeHost = host; this.activePort = endpoint.port;
       this.setState('connecting');
       const t = new LonglinkTransport(c, this.options.requestTimeoutMs, () => { this.syncRequested = true; }); this.transport = t;
       try {
-        await t.connect(host);
+        await t.connect(host, endpoint.port);
         if (signal.aborted) return;
         await this.sync(t);
-        c.host = host; this.session.save(c);
+        c.host = host; c.port = endpoint.port; this.session.save(c);
         if (attempts) this.log('info', 'Protocol connection recovered'); attempts = 0;
         let nextSync = Date.now() + this.options.syncIntervalMs;
         let nextHeartbeat = Date.now() + this.options.heartbeatIntervalMs;
@@ -118,9 +120,9 @@ export class ProtocolBackend implements Backend {
       } catch (error) {
         if (signal.aborted) return;
         this.lastError = error instanceof Error ? error.message : String(error); this.setState('reconnecting');
-        this.log('warn', `${host}: ${this.lastError}`); attempts++; this.reconnects++;
+        this.log('warn', `${host}:${endpoint.port}: ${this.lastError}`); attempts++; this.reconnects++;
       } finally { this.retireTransport(); }
-      try { await sleep(Math.min(this.options.reconnectMs * Math.max(1, Math.floor(attempts / hosts.length) + 1), 60000), undefined, { signal }); }
+      try { await sleep(Math.min(this.options.reconnectMs * Math.max(1, Math.floor(attempts / endpoints.length) + 1), 60000), undefined, { signal }); }
       catch { return; }
     }
   }
@@ -253,11 +255,26 @@ export class ProtocolBackend implements Backend {
   }
   async importSession(raw: unknown) {
     if (this.importing) throw new BridgeError('ERR_SESSION_BUSY', 'Session import is already in progress');
-    const next = validateCredential(raw); this.importing = true;
+    const data = object(raw), next = validateCredential(data);
+    let contacts: Contact[] = [];
+    if (data.contacts !== undefined) {
+      if (!Array.isArray(data.contacts) || data.contacts.length > 50000) throw new BridgeError('ERR_CREDENTIAL', 'Invalid native contact list');
+      contacts = data.contacts.map(rawContact => {
+        const c = object(rawContact);
+        if (typeof c.id !== 'string' || !/^[\w@.:-]{1,256}$/.test(c.id) || typeof c.nickname !== 'string' || c.nickname.length > 256 || typeof c.remark !== 'string' || c.remark.length > 256)
+          throw new BridgeError('ERR_CREDENTIAL', 'Invalid native contact');
+        return { id: c.id, nickname: c.nickname || c.id, remark: c.remark };
+      });
+    }
+    this.importing = true;
     try {
       await this.stopProtocol();
       const importedCursor = next.sync_key;
       this.session.save(next); this.loadCache();
+      for (const contact of contacts) {
+        if (contact.id.endsWith('@chatroom')) this.cache.groups = [...this.cache.groups.filter(g => g.id !== contact.id), { id: contact.id, name: contact.nickname, memberCount: 0, memberCountKnown: false }];
+        else this.cache.contacts = [...this.cache.contacts.filter(c => c.id !== contact.id), contact];
+      }
       // An explicit import replaces any older local cursor for the same account.
       this.cache.cursor = importedCursor; this.session.value!.sync_key = importedCursor; this.persist();
       this.lastError = undefined; this.lastSyncAt = undefined; this.lastHeartbeatAt = undefined;

@@ -295,20 +295,23 @@ test('management auth, real persisted configuration, static template and OneBot 
   const messages = await (await protectedReq('messages')).json(); assert.equal(messages.scope, 'protocol-observed-only');
   const groups = await (await protectedReq('groups')).json(); assert.equal(groups.scope, 'protocol-observed-only'); assert.deepEqual(groups.groups, []);
 });
-test('managed QR lifecycle consumes only structured output, imports SessionKey and preserves backup', async t => {
+test('managed native QR lifecycle consumes only structured output, imports dynamic session material and preserves backup', async t => {
   const f = await fixture(t), dir = path.join(f.dir, 'qr-root'); mkdirSync(path.join(dir, 'runtime'), { recursive: true });
-  writeFileSync(path.join(dir, 'runtime/login_worker.py'), `import json,sys,pathlib,time\nd=pathlib.Path(sys.argv[sys.argv.index('--directory')+1]);d.mkdir(parents=True,exist_ok=True)\np=d/'session.json';p.write_text(json.dumps(dict(uin=2,token='11'*15,wxid='new_self',nickname='替身',host='127.0.0.1',port=1,session_key='22'*16,sync_key='080212020800')))\nprint(json.dumps(dict(state='scanned')),flush=True)\nprint(json.dumps(dict(state='session-ready',sessionFile=str(p))),flush=True)\n`);
+  writeFileSync(path.join(dir, 'runtime/native_login_worker.py'), `import json,sys,pathlib,time\nd=pathlib.Path(sys.argv[sys.argv.index('--directory')+1]);d.mkdir(parents=True,exist_ok=True)\np=d/'session.json';p.write_text(json.dumps(dict(uin=2,token='11'*15,wxid='new_self',nickname='替身',host='127.0.0.1',port=1,body_key='22'*16,s08='33'*16,sync_key='080212020800')))\nprint(json.dumps(dict(state='scanned')),flush=True)\nprint(json.dumps(dict(state='session-ready',sessionFile=str(p))),flush=True)\n`);
   const manager = new QrLoginManager(dir, f.backend, () => {}); t.after(() => manager.close());
-  assert.throws(() => manager.start(), /明确确认/); manager.start(true);
+  await assert.rejects(manager.start(), /明确确认/); await manager.start(true);
   await until(() => f.backend.session.value.wxid === 'new_self' && !manager.status().running);
-  assert.equal(f.backend.session.value.body_key, '22'.repeat(16)); assert.equal(f.backend.session.value.sync_key, '080212020800');
+  assert.equal(f.backend.session.value.body_key, '22'.repeat(16)); assert.equal(f.backend.session.value.s08, '33'.repeat(16)); assert.equal(f.backend.session.value.sync_key, '080212020800');
   assert(!JSON.stringify(manager.status()).includes('2222222222222222'));
+  assert(!JSON.stringify(manager.status()).includes('3333333333333333'));
   f.backend.online = false; assert.equal(manager.status().state, 'offline');
   f.backend.online = true;
-  writeFileSync(path.join(dir, 'runtime/login_worker.py'), `import json,sys\nprint(json.dumps(dict(state='failed',error='OFFLINE_TEST_FAILURE')),flush=True)\nsys.exit(1)\n`);
-  manager.start(true); await until(() => !manager.status().running);
+  const error = '微信登录失败：扫码后认证（ManualAuth，ret=-13，AuthError）。未自动重试认证；请提供此错误信息排查。';
+  writeFileSync(path.join(dir, 'runtime/native_login_worker.py'), `import json,sys\nprint(json.dumps(dict(state='failed',error=${JSON.stringify(error)})),flush=True)\nsys.exit(1)\n`);
+  await manager.start(true); await until(() => !manager.status().running);
   assert.equal(manager.status().state, 'failed');
-  assert.equal(manager.status().online, true); // Previous account online != new QR success.
+  assert.equal(manager.status().error, error);
+  assert.equal(manager.status().online, false); // Native login starts only after the previous sync is stopped.
 });
 test('connection test distinguishes auth/model/HTTP/address/timeout/network without exposing provider body', async t => {
   let status = 401, code = 'invalid_api_key', delay = 0;
